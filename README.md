@@ -120,7 +120,9 @@ Frontend will be at: `http://localhost:5173`
 |---|---|---|
 | `DATABASE_URL` | PostgreSQL connection string (asyncpg) | `postgresql+asyncpg://user:pass@host:5432/evently` |
 | `REDIS_URL` | Redis connection string | `redis://default:pass@host:port` |
-| `SECRET_KEY` | JWT signing secret (min 32 chars) | `your-long-random-secret-key-here` |
+| `ENVIRONMENT` | `development` (default) or `production`. In production the API refuses to start with a weak/default `SECRET_KEY`, disables `/docs`, restricts CORS to `FRONTEND_URL`, and disables sandbox payment confirmation | `production` |
+| `SECRET_KEY` | JWT signing secret (min 32 chars, **unique per deployment** — the repo default is public). Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"` | `your-long-random-secret-key-here` |
+| `BACKEND_URL` | Public base URL of this API; SSLCommerz posts payment callbacks/IPNs to `BACKEND_URL/api/v1/payments/{success,fail,cancel,ipn}` | `https://evently-api.onrender.com` |
 | `GOOGLE_CLIENT_ID` | Google OAuth2 client ID | From Google Cloud Console |
 | `GOOGLE_CLIENT_SECRET` | Google OAuth2 client secret | From Google Cloud Console |
 | `GOOGLE_REDIRECT_URI` | OAuth callback URL | `http://localhost:8000/api/v1/auth/google/callback` |
@@ -163,7 +165,12 @@ Frontend will be at: `http://localhost:5173`
 ### SSLCommerz (Payments)
 1. Register at [developer.sslcommerz.com](https://developer.sslcommerz.com)
 2. Use sandbox credentials for development
-3. Set `SSLCOMMERZ_STORE_ID` and `SSLCOMMERZ_STORE_PASSWORD`
+3. Set `SSLCOMMERZ_STORE_ID` and `SSLCOMMERZ_STORE_PASSWORD` and `BACKEND_URL`
+
+Without SSLCommerz credentials (development only) the app uses an offline **sandbox checkout** that
+confirms payments instantly. That shortcut is automatically disabled as soon as credentials are set
+or `ENVIRONMENT=production`; real payments are confirmed only after the backend validates them with
+SSLCommerz's validation API (transaction id, amount and currency must match).
 
 ---
 
@@ -198,9 +205,14 @@ Once the backend is running, visit:
 ## Running Tests
 
 ```bash
-# Backend unit tests (Pytest)
+# Backend tests (Pytest) — run against a throwaway SQLite file; never touches your real DB/Redis/gateway
 cd backend
-pytest tests/ -v
+pip install -r requirements-dev.txt
+pytest -v
+
+# Dependency + static security scans
+pip-audit --local
+bandit -r app -ll
 
 # Selenium E2E tests
 cd backend/tests/selenium

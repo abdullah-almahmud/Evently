@@ -14,9 +14,13 @@ export function GoogleCallbackPage() {
     if (processed.current) return
     processed.current = true
 
-    const accessToken = searchParams.get('access_token')
-    const refreshToken = searchParams.get('refresh_token')
+    // Tokens arrive in the URL fragment (never sent to servers or written to logs); errors stay in the query.
+    const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+    const accessToken = fragment.get('access_token')
+    const refreshToken = fragment.get('refresh_token')
     const error = searchParams.get('error')
+    // Scrub the tokens from the address bar and history right away.
+    window.history.replaceState(null, '', window.location.pathname)
 
     if (error) {
       toast.error(`Authentication failed: ${error}`)

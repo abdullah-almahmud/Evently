@@ -14,7 +14,10 @@ import { toast } from 'sonner'
 export function LoginPage() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  const redirectUrl = searchParams.get('redirect') || '/'
+  // Only same-origin absolute paths: blocks open redirects such as //evil.com or /\evil.com
+  const requestedRedirect = searchParams.get('redirect') || '/'
+  // (control characters are rejected too: browsers strip tabs/newlines, turning "/\t/evil.com" into "//evil.com")
+  const redirectUrl = /^\/(?![/\\])[^\u0000-\u001f]*$/.test(requestedRedirect) ? requestedRedirect : '/'
   const loginToStore = useAuthStore((state) => state.login)
 
   const [email, setEmail] = useState('')

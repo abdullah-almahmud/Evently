@@ -1,13 +1,13 @@
 from typing import List
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import inspect as sa_inspect, select
+from sqlalchemy import func, inspect as sa_inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.core.deps import get_current_organizer
 from app.core.seating import build_generic_sections_for_capacity, sort_sections_front_to_back
-from app.models import LayoutType, User, Venue, VenueSection
+from app.models import Event, LayoutType, Seat, User, UserRole, Venue, VenueSection
 from app.schemas.venue import (
     VenueCreate,
     VenueResponse,
@@ -20,6 +20,15 @@ router = APIRouter()
 
 
 MAX_SEATED_CAPACITY = 500
+
+
+def _assert_can_manage(venue: Venue, user: User) -> None:
+    """Venues are editable only by whoever created them, or an administrator."""
+    if user.role != UserRole.ADMIN and venue.created_by != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to modify this venue",
+        )
 
 
 def format_venue_response(venue: Venue) -> VenueResponse:
@@ -173,7 +182,21 @@ async def update_venue(
             detail="Venue not found",
         )
 
-    update_dict = data.model_dump(exclude_unset=True)
+    _assert_can_manage(venue, current_user)
+
+    # Only description is nullable; explicit nulls elsewhere would be a NOT NULL violation.
+    update_dict = {
+        k: v for k, v in data.model_dump(exclude_unset=True).items() if v is not None or k == "description"
+    }
+    if update_dict.get("layout_type", venue.layout_type) != venue.layout_type:
+        in_use = (
+            await db.execute(select(func.count(Event.id)).where(Event.venue_id == venue_id))
+        ).scalar_one()
+        if in_use:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Layout type cannot be changed while events are using this venue",
+            )
     for field, value in update_dict.items():
         setattr(venue, field, value)
 
@@ -200,6 +223,8 @@ async def add_venue_section(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Venue not found",
         )
+
+    _assert_can_manage(venue, current_user)
 
     if venue.layout_type != LayoutType.SEATED:
         raise HTTPException(
@@ -230,6 +255,14 @@ async def delete_venue_section(
     """
     Removes a seated section from a venue.
     """
+    venue = (await db.execute(select(Venue).where(Venue.id == venue_id))).scalar_one_or_none()
+    if not venue:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Venue not found",
+        )
+    _assert_can_manage(venue, current_user)
+
     query = select(VenueSection).where(
         VenueSection.id == section_id,
         VenueSection.venue_id == venue_id,
@@ -241,6 +274,16 @@ async def delete_venue_section(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Venue section not found",
+        )
+
+    # Deleting a section cascades to its seats, which would wipe seats attendees have booked.
+    seats_in_use = (
+        await db.execute(select(func.count(Seat.id)).where(Seat.section_id == section_id))
+    ).scalar_one()
+    if seats_in_use:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete a section that already has seats generated for events",
         )
 
     await db.delete(section)

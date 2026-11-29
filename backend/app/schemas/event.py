@@ -4,25 +4,25 @@ from typing import Any, List, Optional
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.models import EventCategory, EventStatus
-from app.schemas.user import UserResponse
+from app.schemas.user import HttpUrlStr, UserSummary
 from app.schemas.venue import VenueResponse
 
 
 class TicketTierCreate(BaseModel):
     """Schema for defining a new ticket tier."""
     name: str = Field(..., min_length=1, max_length=100)
-    description: Optional[str] = None
-    price: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
-    total_quantity: int = Field(..., gt=0)
+    description: Optional[str] = Field(None, max_length=500)
+    price: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"), max_digits=10, decimal_places=2)
+    total_quantity: int = Field(..., gt=0, le=100000)
     max_per_user: int = Field(default=4, gt=0, le=20)
 
 
 class TicketTierUpdate(BaseModel):
     """Schema for updating an existing ticket tier."""
     name: Optional[str] = Field(None, min_length=1, max_length=100)
-    description: Optional[str] = None
-    price: Optional[Decimal] = Field(None, ge=Decimal("0.00"))
-    total_quantity: Optional[int] = Field(None, gt=0)
+    description: Optional[str] = Field(None, max_length=500)
+    price: Optional[Decimal] = Field(None, ge=Decimal("0.00"), max_digits=10, decimal_places=2)
+    total_quantity: Optional[int] = Field(None, gt=0, le=100000)
     max_per_user: Optional[int] = Field(None, gt=0, le=20)
     is_active: Optional[bool] = None
 
@@ -46,17 +46,17 @@ class TicketTierResponse(BaseModel):
 class EventCreate(BaseModel):
     """Schema for creating a new campus event."""
     title: str = Field(..., min_length=3, max_length=255)
-    description: Optional[str] = None
+    description: Optional[str] = Field(None, max_length=10000)
     category: EventCategory = EventCategory.OTHER
     venue_id: Optional[UUID] = None
-    banner_url: Optional[str] = None
+    banner_url: Optional[HttpUrlStr] = None
     start_datetime: datetime
     end_datetime: datetime
     registration_start: Optional[datetime] = None
     registration_end: Optional[datetime] = None
     is_seated: bool = False
     seat_hold_enabled: bool = False
-    ticket_tiers: Optional[List[TicketTierCreate]] = None
+    ticket_tiers: Optional[List[TicketTierCreate]] = Field(None, max_length=20)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -70,20 +70,23 @@ class EventCreate(BaseModel):
 
 
 class EventUpdate(BaseModel):
-    """Schema for updating event information."""
+    """
+    Schema for updating event information.
+    `status` is deliberately absent: lifecycle changes go through /publish and DELETE,
+    otherwise an organizer could self-publish a tier-less event or revive a cancelled one.
+    """
     title: Optional[str] = Field(None, min_length=3, max_length=255)
-    description: Optional[str] = None
+    description: Optional[str] = Field(None, max_length=10000)
     category: Optional[EventCategory] = None
     venue_id: Optional[UUID] = None
-    banner_url: Optional[str] = None
+    banner_url: Optional[HttpUrlStr] = None
     start_datetime: Optional[datetime] = None
     end_datetime: Optional[datetime] = None
     registration_start: Optional[datetime] = None
     registration_end: Optional[datetime] = None
-    status: Optional[EventStatus] = None
     is_seated: Optional[bool] = None
     seat_hold_enabled: Optional[bool] = None
-    ticket_tiers: Optional[List[TicketTierCreate]] = None
+    ticket_tiers: Optional[List[TicketTierCreate]] = Field(None, max_length=20)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -114,7 +117,7 @@ class EventResponse(BaseModel):
     seat_hold_enabled: bool = False
     created_at: datetime
     updated_at: datetime
-    organizer: Optional[UserResponse] = None
+    organizer: Optional[UserSummary] = None
     venue_name: Optional[str] = None
     venue: Optional[VenueResponse] = None
     tiers: List[TicketTierResponse] = []

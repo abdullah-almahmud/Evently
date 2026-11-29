@@ -147,7 +147,8 @@ async def review_organizer_request(
         user_query = select(User).where(User.id == req.user_id)
         user_res = await db.execute(user_query)
         target_user = user_res.scalar_one_or_none()
-        if target_user:
+        # Only promote attendees: re-approving an old request must never demote an admin.
+        if target_user and target_user.role == UserRole.ATTENDEE:
             target_user.role = UserRole.ORGANIZER
 
     await db.commit()
@@ -294,4 +295,4 @@ async def list_all_platform_events(
     )
     result = await db.execute(query)
     events = result.scalars().all()
-    return [format_event_response(e) for e in events]
+    return [format_event_response(e, include_organizer_email=True) for e in events]

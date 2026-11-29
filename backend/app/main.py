@@ -3,12 +3,14 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
-from app.core.config import settings
+from app.core.config import DEFAULT_SECRET_KEY, settings
 from app.core.database import AsyncSessionLocal, Base, engine
 from app.core.redis import close_redis, get_redis, mark_redis_unavailable
 from app.core.seed_venues import ensure_default_venues
 
 logger = logging.getLogger("uvicorn")
+# httpx logs full request URLs at INFO, which would put gateway credentials in the logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 @asynccontextmanager
@@ -18,6 +20,11 @@ async def lifespan(app: FastAPI):
     Initializes database schema, verifies Redis connectivity, and handles graceful shutdown.
     """
     logger.info("Starting Evently Backend API...")
+    if settings.SECRET_KEY == DEFAULT_SECRET_KEY:
+        logger.warning(
+            "SECRET_KEY is the public default from the repo: anyone can forge login tokens. "
+            "Set a unique SECRET_KEY before deploying."
+        )
 
     # Verify and sync database schema
     try:
@@ -62,17 +69,15 @@ app = FastAPI(
     description="University Campus Event Management System Backend API",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url=None if settings.is_production else "/docs",
+    redoc_url=None if settings.is_production else "/redoc",
+    openapi_url=None if settings.is_production else "/openapi.json",
 )
 
-# CORS configuration allowing configured frontend origins
-allowed_origins = [
-    settings.FRONTEND_URL,
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:3000",
-]
+# CORS configuration allowing configured frontend origins (localhost only outside production)
+allowed_origins = [settings.FRONTEND_URL.rstrip("/")]
+if not settings.is_production:
+    allowed_origins += ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"]
 # Remove any empty strings and duplicates
 allowed_origins = list({origin for origin in allowed_origins if origin})
 

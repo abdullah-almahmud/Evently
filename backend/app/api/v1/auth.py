@@ -1,13 +1,18 @@
+import secrets
 import uuid
 from typing import Optional
+from urllib.parse import urlencode
 from authlib.integrations.httpx_client import AsyncOAuth2Client
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.rate_limit import login_limiter
 from app.core.security import (
+    DUMMY_PASSWORD_HASH,
     create_access_token,
     create_refresh_token,
     decode_token,
@@ -18,6 +23,19 @@ from app.models import User, UserRole
 from app.schemas.auth import LoginRequest, RefreshRequest, RegisterRequest, TokenResponse
 
 router = APIRouter()
+
+OAUTH_STATE_COOKIE = "oauth_state"
+GOOGLE_COOKIE_PATH = "/api/v1/auth/google"
+
+
+def _issue_tokens(user: User) -> TokenResponse:
+    return TokenResponse(
+        access_token=create_access_token(
+            data={"sub": str(user.id), "role": user.role.value, "email": user.email}
+        ),
+        refresh_token=create_refresh_token(data={"sub": str(user.id)}),
+        token_type="bearer",
+    )
 
 
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
@@ -34,7 +52,7 @@ async def register(
         or_(User.email == data.email.lower(), User.username == data.username.lower())
     )
     result = await db.execute(query)
-    existing_user = result.scalar_one_or_none()
+    existing_user = result.scalars().first()
 
     if existing_user:
         if existing_user.email.lower() == data.email.lower():
@@ -58,21 +76,18 @@ async def register(
         is_active=True,
     )
     db.add(new_user)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # Lost a race with a concurrent registration for the same email/username.
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A user with this email or username already exists",
+        ) from None
     await db.refresh(new_user)
 
-    access_token = create_access_token(
-        data={"sub": str(new_user.id), "role": new_user.role.value, "email": new_user.email}
-    )
-    refresh_token = create_refresh_token(
-        data={"sub": str(new_user.id)}
-    )
-
-    return TokenResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_type="bearer",
-    )
+    return _issue_tokens(new_user)
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -84,18 +99,18 @@ async def login(
     Authenticates a user with email and password.
     Returns new access and refresh JWT tokens.
     """
-    query = select(User).where(User.email == data.email.lower())
-    result = await db.execute(query)
+    email = data.email.lower()
+    login_limiter.check(email)
+
+    result = await db.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
 
-    if not user or not user.hashed_password:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    # Always run one bcrypt comparison so unknown emails cost the same as wrong passwords.
+    stored_hash = user.hashed_password if user and user.hashed_password else DUMMY_PASSWORD_HASH
+    password_ok = verify_password(data.password, stored_hash)
 
-    if not verify_password(data.password, user.hashed_password):
+    if not user or not user.hashed_password or not password_ok:
+        login_limiter.fail(email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
@@ -109,18 +124,8 @@ async def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    access_token = create_access_token(
-        data={"sub": str(user.id), "role": user.role.value, "email": user.email}
-    )
-    refresh_token = create_refresh_token(
-        data={"sub": str(user.id)}
-    )
-
-    return TokenResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_type="bearer",
-    )
+    login_limiter.reset(email)
+    return _issue_tokens(user)
 
 
 @router.post("/refresh", response_model=TokenResponse)
@@ -131,12 +136,7 @@ async def refresh_tokens(
     """
     Generates a new access token using a valid refresh token.
     """
-    payload = decode_token(data.refresh_token)
-    if payload.get("type") != "refresh":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token type for refresh endpoint",
-        )
+    payload = decode_token(data.refresh_token, token_type="refresh")
 
     user_id_str = payload.get("sub")
     if not user_id_str:
@@ -151,7 +151,7 @@ async def refresh_tokens(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid subject ID in token",
-        )
+        ) from None
 
     query = select(User).where(User.id == user_id)
     result = await db.execute(query)
@@ -186,6 +186,7 @@ async def logout():
 async def google_login():
     """
     Initiates Google OAuth2 login flow by redirecting to Google's consent screen.
+    The anti-CSRF `state` is also bound to the browser via a short-lived HttpOnly cookie.
     """
     if not settings.GOOGLE_CLIENT_ID:
         raise HTTPException(
@@ -202,24 +203,52 @@ async def google_login():
         "https://accounts.google.com/o/oauth2/v2/auth",
         redirect_uri=settings.GOOGLE_REDIRECT_URI,
     )
-    return RedirectResponse(url=authorization_url)
+    response = RedirectResponse(url=authorization_url)
+    response.set_cookie(
+        OAUTH_STATE_COOKIE,
+        state,
+        max_age=600,
+        httponly=True,
+        secure=settings.is_production,
+        samesite="lax",
+        path=GOOGLE_COOKIE_PATH,
+    )
+    return response
+
+
+def _frontend_redirect(path_suffix: str) -> RedirectResponse:
+    """Redirect to the frontend callback page; always drops the one-time state cookie."""
+    response = RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/auth/callback{path_suffix}")
+    response.delete_cookie(OAUTH_STATE_COOKIE, path=GOOGLE_COOKIE_PATH)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _oauth_error(reason: str) -> RedirectResponse:
+    return _frontend_redirect("?" + urlencode({"error": reason[:64]}))
 
 
 @router.get("/google/callback")
 async def google_callback(
+    request: Request,
     code: Optional[str] = Query(None),
     state: Optional[str] = Query(None),
     error: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Google OAuth2 callback handler: exchanges authorization code for tokens,
-    retrieves user profile from Google, creates or updates the user account,
-    and redirects to the frontend with authentication tokens in query params.
+    Google OAuth2 callback handler: validates `state`, exchanges the authorization code,
+    retrieves the verified Google profile, creates or links the user account, and redirects
+    to the frontend with the tokens in the URL fragment (never sent to servers or logged).
     """
+    expected_state = request.cookies.get(OAUTH_STATE_COOKIE)
+    if not state or not expected_state or not secrets.compare_digest(
+        state.encode("utf-8"), expected_state.encode("utf-8")
+    ):
+        return _oauth_error("invalid_state")
+
     if error or not code:
-        redirect_err = f"{settings.FRONTEND_URL}/auth/callback?error={error or 'missing_code'}"
-        return RedirectResponse(url=redirect_err)
+        return _oauth_error(error or "missing_code")
 
     client = AsyncOAuth2Client(
         client_id=settings.GOOGLE_CLIENT_ID,
@@ -237,24 +266,30 @@ async def google_callback(
             token=token_data,
         )
         profile = userinfo_resp.json()
-    except Exception as e:
-        redirect_err = f"{settings.FRONTEND_URL}/auth/callback?error=oauth_exchange_failed"
-        return RedirectResponse(url=redirect_err)
+    except Exception:
+        return _oauth_error("oauth_exchange_failed")
 
     google_id = profile.get("sub")
-    email = profile.get("email", "").lower()
+    email = (profile.get("email") or "").lower()
     full_name = profile.get("name") or "Google User"
     avatar_url = profile.get("picture")
 
-    if not email:
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/auth/callback?error=email_not_provided")
+    if not google_id or not email:
+        return _oauth_error("email_not_provided")
+    # Never link or create accounts from an email Google has not verified.
+    if profile.get("email_verified") not in (True, "true"):
+        return _oauth_error("email_not_verified")
 
-    # Locate existing user by google_id or email
-    query = select(User).where(or_(User.google_id == google_id, User.email == email))
-    result = await db.execute(query)
-    user = result.scalar_one_or_none()
+    # Prefer the stable Google subject; fall back to email for first-time linking.
+    user = (await db.execute(select(User).where(User.google_id == google_id))).scalar_one_or_none()
+    if user is None:
+        user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
 
     if user:
+        if user.google_id and user.google_id != google_id:
+            return _oauth_error("account_conflict")
+        if not user.is_active:
+            return _oauth_error("account_disabled")
         if not user.google_id:
             user.google_id = google_id
         if avatar_url and not user.avatar_url:
@@ -284,15 +319,7 @@ async def google_callback(
         await db.commit()
         await db.refresh(user)
 
-    access_token = create_access_token(
-        data={"sub": str(user.id), "role": user.role.value, "email": user.email}
+    tokens = _issue_tokens(user)
+    return _frontend_redirect(
+        "#" + urlencode({"access_token": tokens.access_token, "refresh_token": tokens.refresh_token})
     )
-    refresh_token = create_refresh_token(
-        data={"sub": str(user.id)}
-    )
-
-    frontend_redirect = (
-        f"{settings.FRONTEND_URL}/auth/callback"
-        f"?access_token={access_token}&refresh_token={refresh_token}"
-    )
-    return RedirectResponse(url=frontend_redirect)

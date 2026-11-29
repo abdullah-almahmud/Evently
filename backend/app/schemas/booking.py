@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import List, Optional
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from app.models import BookingStatus
 from app.schemas.ticket import TicketEventSummary, TicketResponse, TicketTierSummary
 
@@ -10,14 +10,14 @@ from app.schemas.ticket import TicketEventSummary, TicketResponse, TicketTierSum
 class BookingCreateItem(BaseModel):
     """Single tier+quantity item in a booking creation request."""
     tier_id: UUID
-    quantity: int
+    quantity: int = Field(..., gt=0, le=20)
     seat_id: Optional[UUID] = None  # Required for seated events (1 seat per item)
 
 
 class BookingCreate(BaseModel):
     """Payload for creating a new booking."""
     event_id: UUID
-    items: List[BookingCreateItem]
+    items: List[BookingCreateItem] = Field(..., min_length=1, max_length=20)
 
 
 class BookingItemResponse(BaseModel):

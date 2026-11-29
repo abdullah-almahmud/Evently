@@ -40,9 +40,9 @@ class VenueUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=255)
     address: Optional[str] = Field(None, min_length=5, max_length=500)
     city: Optional[str] = Field(None, min_length=2, max_length=100)
-    total_capacity: Optional[int] = Field(None, gt=0)
+    total_capacity: Optional[int] = Field(None, gt=0, le=50000)
     layout_type: Optional[LayoutType] = None
-    description: Optional[str] = None
+    description: Optional[str] = Field(None, max_length=5000)
 
 
 class VenueResponse(BaseModel):

@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 from typing import Optional
 import resend
@@ -56,17 +57,17 @@ async def send_booking_confirmation(
                 <h1>Booking Confirmed!</h1>
             </div>
             <div class="content">
-                <p>Hello <strong>{user_name}</strong>,</p>
-                <p>Your tickets for <strong>{event_title}</strong> have been secured. We look forward to seeing you there!</p>
+                <p>Hello <strong>{html.escape(user_name)}</strong>,</p>
+                <p>Your tickets for <strong>{html.escape(event_title)}</strong> have been secured. We look forward to seeing you there!</p>
                 
                 <div class="info-box">
                     <div class="info-row">
                         <span class="label">Booking ID:</span>
-                        <span class="value">{booking_id}</span>
+                        <span class="value">{html.escape(booking_id)}</span>
                     </div>
                     <div class="info-row">
                         <span class="label">Date & Time:</span>
-                        <span class="value">{event_date}</span>
+                        <span class="value">{html.escape(event_date)}</span>
                     </div>
                     <div class="info-row">
                         <span class="label">Status:</span>
@@ -76,7 +77,7 @@ async def send_booking_confirmation(
 
                 <div class="qr-notice">
                     <strong>Digital Ticket Token:</strong><br/>
-                    <code>{ticket_qr_code}</code><br/>
+                    <code>{html.escape(ticket_qr_code)}</code><br/>
                     <small>Present this QR code or code at gate check-in via the Evently App.</small>
                 </div>
 
@@ -140,8 +141,8 @@ async def send_event_reminder(
                 <h2>Upcoming Event Reminder</h2>
             </div>
             <div class="content">
-                <p>Hello <strong>{user_name}</strong>,</p>
-                <p>This is a quick reminder that <strong>{event_title}</strong> is happening on <strong>{event_date}</strong>.</p>
+                <p>Hello <strong>{html.escape(user_name)}</strong>,</p>
+                <p>This is a quick reminder that <strong>{html.escape(event_title)}</strong> is happening on <strong>{html.escape(event_date)}</strong>.</p>
                 <p>Please make sure to have your digital ticket QR code ready for gate scanning.</p>
             </div>
             <div class="footer">

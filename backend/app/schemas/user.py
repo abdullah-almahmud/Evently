@@ -1,8 +1,21 @@
 from datetime import datetime
-from typing import Optional
+from typing import Annotated, Optional
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from app.models import OrganizerRequestStatus, UserRole
+
+# http(s) only (blocks javascript:/data: URLs) and capped to the 1024-char DB columns.
+HttpUrlStr = Annotated[str, StringConstraints(max_length=1024, pattern=r"^https?://\S+$")]
+
+
+class UserSummary(BaseModel):
+    """Public-safe user view: no role/status/contact. `email` is filled for admin views only."""
+    id: UUID
+    full_name: str
+    avatar_url: Optional[str] = None
+    email: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class UserResponse(BaseModel):
@@ -23,7 +36,7 @@ class UserResponse(BaseModel):
 class UserUpdateRequest(BaseModel):
     """Editable profile attributes for current user."""
     full_name: Optional[str] = Field(None, min_length=1, max_length=100)
-    avatar_url: Optional[str] = None
+    avatar_url: Optional[HttpUrlStr] = None
 
 
 class UserRoleUpdate(BaseModel):

@@ -15,10 +15,8 @@ from app.core.database import get_db
 from app.core.deps import (
     get_current_active_user,
     get_current_organizer,
-    get_current_user,
     get_optional_current_user,
     get_optional_user_id,
-    oauth2_scheme,
 )
 from app.core.redis import hold_seat, release_seat
 from app.core.seating import (
@@ -26,7 +24,6 @@ from app.core.seating import (
     row_label_from_index,
     sort_sections_front_to_back,
 )
-from app.core.security import decode_token
 from app.models import (
     Booking,
     BookingItem,
@@ -69,7 +66,7 @@ from app.schemas.staff import (
     VolunteerApplicationResponse,
     VolunteerApplicationReview,
 )
-from app.schemas.user import UserResponse
+from app.schemas.user import UserSummary
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +85,8 @@ def _event_load_options():
     )
 
 
-def format_event_response(event: Event) -> EventResponse:
-    """Helper to convert Event ORM model to EventResponse with nested relationships."""
+def format_event_response(event: Event, include_organizer_email: bool = False) -> EventResponse:
+    """Converts an Event ORM model to EventResponse; organizer contact data is admin-only."""
     venue_name = event.venue.name if event.venue else None
     venue_resp = format_venue_response(event.venue) if event.venue else None
     tier_responses = [TicketTierResponse.model_validate(t) for t in (event.tiers or [])]
@@ -110,7 +107,16 @@ def format_event_response(event: Event) -> EventResponse:
         seat_hold_enabled=bool(event.seat_hold_enabled) if event.is_seated else False,
         created_at=event.created_at,
         updated_at=event.updated_at,
-        organizer=event.organizer,
+        organizer=(
+            UserSummary(
+                id=event.organizer.id,
+                full_name=event.organizer.full_name,
+                avatar_url=event.organizer.avatar_url,
+                email=event.organizer.email if include_organizer_email else None,
+            )
+            if event.organizer
+            else None
+        ),
         venue_name=venue_name,
         venue=venue_resp,
         tiers=tier_responses,
@@ -294,7 +300,8 @@ async def list_published_events(
     if category:
         base_filter.append(Event.category == category)
     if search:
-        base_filter.append(Event.title.ilike(f"%{search.strip()}%"))
+        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        base_filter.append(Event.title.ilike(f"%{term}%", escape="\\"))
 
     # Count total matching events
     count_query = select(func.count(Event.id)).where(*base_filter)
@@ -419,10 +426,11 @@ async def create_event(
 @router.get("/{event_id}", response_model=EventResponse)
 async def get_event_detail(
     event_id: UUID,
+    viewer: Optional[User] = Depends(get_optional_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EventResponse:
     """
-    Retrieves detailed event information.
+    Retrieves detailed event information. Drafts are visible only to their organizer or an admin.
     """
     query = (
         select(Event)
@@ -432,7 +440,10 @@ async def get_event_detail(
     res = await db.execute(query)
     event = res.scalar_one_or_none()
 
-    if not event:
+    can_see_draft = viewer is not None and event is not None and (
+        viewer.id == event.organizer_id or viewer.role == UserRole.ADMIN
+    )
+    if not event or (event.status == EventStatus.DRAFT and not can_see_draft):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Event not found",
@@ -475,6 +486,21 @@ async def update_event(
 
     update_dict = data.model_dump(exclude_unset=True)
     tier_updates = update_dict.pop("ticket_tiers", None)
+    # Explicit nulls on NOT NULL columns would otherwise surface as a 500 from the database.
+    for required in ("title", "category", "start_datetime", "end_datetime", "is_seated", "seat_hold_enabled"):
+        if update_dict.get(required, "") is None:
+            update_dict.pop(required)
+
+    def _utc(value: datetime) -> datetime:  # clients may send naive timestamps; compare as UTC instead of crashing
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+    if _utc(update_dict.get("end_datetime", event.end_datetime)) <= _utc(
+        update_dict.get("start_datetime", event.start_datetime)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Event end datetime must be after start datetime",
+        )
 
     # Immutability rule: General Admission events cannot be turned into interactive seated events later
     if "is_seated" in update_dict:
@@ -611,6 +637,12 @@ async def publish_event(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Event must have at least one ticket tier before it can be published",
+        )
+
+    if event.status in (EventStatus.CANCELLED, EventStatus.COMPLETED):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A cancelled or completed event cannot be published again",
         )
 
     event.status = EventStatus.PUBLISHED
@@ -922,6 +954,14 @@ async def review_volunteer_application(
                 assigned_by=current_user.id,
             )
             db.add(staff)
+    else:
+        # A rejected volunteer must not keep gate/check-in access granted by an earlier approval.
+        await db.execute(
+            delete(EventStaff).where(
+                EventStaff.event_id == event_id,
+                EventStaff.user_id == application.user_id,
+            )
+        )
 
     await db.commit()
 
@@ -1321,6 +1361,7 @@ async def hold_event_seat(
             )
             .join(Event, Event.id == Seat.event_id)
             .where(Seat.id == seat_id, Seat.event_id == event_id)
+            .with_for_update(of=Seat)  # serialises competing holders of the same seat
         )
     ).first()
 

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from app.models import StaffRole, VolunteerApplicationStatus
 from app.schemas.user import UserResponse
 
@@ -36,7 +36,7 @@ class VolunteerApplicationResponse(BaseModel):
 
 class VolunteerApplicationCreate(BaseModel):
     """Payload for submitting a volunteer application."""
-    motivation: str
+    motivation: str = Field(..., min_length=1, max_length=2000)
 
 
 class VolunteerApplicationReview(BaseModel):

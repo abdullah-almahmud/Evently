@@ -3,12 +3,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from uuid import UUID
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.api.v1.bookings import (
     _booking_load_options,
@@ -24,10 +25,10 @@ from app.models import (
     Payment,
     PaymentGateway,
     PaymentStatus,
-    Ticket,
     User,
 )
 from app.schemas.booking import BookingResponse
+from app.services.payment_service import validate_payment
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +36,8 @@ router = APIRouter()
 
 
 class PaymentActionRequest(BaseModel):
-    method: str = "Card / Mobile Banking (Sandbox)"
-    tran_id: Optional[str] = None
+    method: str = Field("Card / Mobile Banking (Sandbox)", max_length=100)
+    tran_id: Optional[str] = Field(None, max_length=100)
 
 
 class PaymentInitiateResponse(BaseModel):
@@ -49,6 +50,18 @@ class PaymentInitiateResponse(BaseModel):
     message: str
 
 
+def _booking_query(booking_id: UUID, lock: bool = False):
+    """Booking with everything payment finalisation needs; `lock` serialises concurrent writers."""
+    # payment is loaded with selectinload (a separate statement AFTER the row lock): a joined load
+    # would reuse the pre-lock snapshot and miss a payment a concurrent request just committed.
+    query = (
+        select(Booking)
+        .where(Booking.id == booking_id)
+        .options(*_booking_load_options(), selectinload(Booking.payment))
+    )
+    return query.with_for_update(of=Booking) if lock else query
+
+
 @router.post("/initiate/{booking_id}", response_model=PaymentInitiateResponse)
 async def initiate_payment(
     booking_id: UUID,
@@ -59,12 +72,13 @@ async def initiate_payment(
     """
     Initiates payment for a pending booking.
     Uses SSLCommerz Gateway if store credentials are configured, otherwise prepares a
-    local sandbox payment transaction so attendees can complete payment cleanly offline.
+    local sandbox payment transaction (development only) so attendees can pay offline.
     """
     result = await db.execute(
         select(Booking)
         .where(Booking.id == booking_id)
-        .options(joinedload(Booking.payment), joinedload(Booking.event))
+        .options(selectinload(Booking.payment), joinedload(Booking.event))
+        .with_for_update(of=Booking)
     )
     booking = result.scalar_one_or_none()
     if not booking:
@@ -82,6 +96,13 @@ async def initiate_payment(
             amount=float(booking.total_amount),
             gateway="FREE" if float(booking.total_amount) == 0 else "SSLCOMMERZ",
             message="Booking is already confirmed.",
+        )
+
+    gateway_enabled = settings.sslcommerz_configured
+    if not gateway_enabled and settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Payment gateway is not configured",
         )
 
     tran_id = (
@@ -107,54 +128,65 @@ async def initiate_payment(
 
     await db.commit()
 
-    if settings.SSLCOMMERZ_STORE_ID and settings.SSLCOMMERZ_STORE_PASSWORD:
-        try:
-            import httpx
+    if not gateway_enabled:
+        return PaymentInitiateResponse(
+            mode="sandbox",
+            booking_id=booking.id,
+            tran_id=tran_id,
+            amount=float(booking.total_amount),
+            gateway="SSLCOMMERZ_SANDBOX",
+            message="Sandbox payment ready for instant confirmation.",
+        )
 
-            api_url = f"{settings.sslcommerz_base_url}/gwprocess/v4/api.php"
-            form_data = {
-                "store_id": settings.SSLCOMMERZ_STORE_ID,
-                "store_passwd": settings.SSLCOMMERZ_STORE_PASSWORD,
-                "total_amount": str(booking.total_amount),
-                "currency": "BDT",
-                "tran_id": tran_id,
-                "success_url": f"{settings.FRONTEND_URL.rstrip('/')}/my-bookings?payment=success&tran_id={tran_id}",
-                "fail_url": f"{settings.FRONTEND_URL.rstrip('/')}/my-bookings?payment=fail&tran_id={tran_id}",
-                "cancel_url": f"{settings.FRONTEND_URL.rstrip('/')}/my-bookings?payment=cancel&tran_id={tran_id}",
-                "cus_name": current_user.full_name,
-                "cus_email": current_user.email,
-                "cus_add1": "UIU Campus, Madani Avenue",
-                "cus_city": "Dhaka",
-                "cus_country": "Bangladesh",
-                "cus_phone": "01700000000",
-                "shipping_method": "NO",
-                "product_name": booking.event.title if booking.event else "Evently Ticket",
-                "product_category": "Event Ticket",
-                "product_profile": "non-physical-goods",
-            }
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(api_url, data=form_data)
-                data = resp.json()
-                if data.get("status") == "SUCCESS" and data.get("GatewayPageURL"):
-                    return PaymentInitiateResponse(
-                        mode="sslcommerz",
-                        booking_id=booking.id,
-                        tran_id=tran_id,
-                        amount=float(booking.total_amount),
-                        gateway="SSLCOMMERZ",
-                        gateway_url=data["GatewayPageURL"],
-                        message="Redirecting to SSLCommerz payment gateway.",
-                    )
-        except Exception as exc:
-            logger.warning(f"SSLCommerz initiation fallback to sandbox checkout: {exc}")
+    # Gateway callbacks go to THIS API (which verifies them), never straight to the SPA.
+    callback_base = f"{settings.BACKEND_URL.rstrip('/')}/api/v1/payments"
+    form_data = {
+        "store_id": settings.SSLCOMMERZ_STORE_ID,
+        "store_passwd": settings.SSLCOMMERZ_STORE_PASSWORD,
+        "total_amount": f"{booking.total_amount:.2f}",
+        "currency": "BDT",
+        "tran_id": tran_id,
+        "success_url": f"{callback_base}/success",
+        "fail_url": f"{callback_base}/fail",
+        "cancel_url": f"{callback_base}/cancel",
+        "ipn_url": f"{callback_base}/ipn",
+        "cus_name": current_user.full_name,
+        "cus_email": current_user.email,
+        "cus_add1": "UIU Campus, Madani Avenue",
+        "cus_city": "Dhaka",
+        "cus_country": "Bangladesh",
+        "cus_phone": "01700000000",
+        "shipping_method": "NO",
+        "product_name": booking.event.title if booking.event else "Evently Ticket",
+        "product_category": "Event Ticket",
+        "product_profile": "non-physical-goods",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(f"{settings.sslcommerz_base_url}/gwprocess/v4/api.php", data=form_data)
+            data = resp.json()
+    except Exception as exc:
+        logger.error(f"SSLCommerz session initiation failed: {type(exc).__name__}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Payment gateway is unreachable. Please try again.",
+        ) from exc
 
-    return PaymentInitiateResponse(
-        mode="sandbox",
-        booking_id=booking.id,
-        tran_id=tran_id,
-        amount=float(booking.total_amount),
-        gateway="SSLCOMMERZ_SANDBOX",
-        message="Sandbox payment ready for instant confirmation.",
+    if data.get("status") == "SUCCESS" and data.get("GatewayPageURL"):
+        return PaymentInitiateResponse(
+            mode="sslcommerz",
+            booking_id=booking.id,
+            tran_id=tran_id,
+            amount=float(booking.total_amount),
+            gateway="SSLCOMMERZ",
+            gateway_url=data["GatewayPageURL"],
+            message="Redirecting to SSLCommerz payment gateway.",
+        )
+
+    logger.error(f"SSLCommerz rejected session: {data.get('failedreason')}")
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="Payment gateway rejected the payment session.",
     )
 
 
@@ -166,6 +198,13 @@ async def _finalize_booking_payment(
     raw_payload: Optional[Dict[str, Any]] = None,
 ) -> BookingResponse:
     """Marks payment SUCCESS, transitions booking to CONFIRMED, and issues Ticket QR passes."""
+    if booking.status in (BookingStatus.CANCELLED, BookingStatus.REFUNDED):
+        # Inventory was already released; confirming now would oversell the event.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Booking was cancelled; it can no longer be paid",
+        )
+
     now = datetime.now(timezone.utc)
     existing_tickets = sum(len(item.tickets or []) for item in (booking.items or []))
 
@@ -208,14 +247,17 @@ async def confirm_sandbox_payment(
     db: AsyncSession = Depends(get_db),
 ) -> BookingResponse:
     """
-    Confirms payment for a PENDING booking, marks Payment SUCCESS, transitions booking to CONFIRMED,
-    and issues digital QR entry passes so they immediately appear under My Tickets.
+    DEVELOPMENT ONLY: confirms payment without any gateway involvement so the app can be
+    demoed offline. Refused whenever a real gateway is configured or ENVIRONMENT=production,
+    because it lets the booking owner mark their own order as paid.
     """
-    result = await db.execute(
-        select(Booking)
-        .where(Booking.id == booking_id)
-        .options(*_booking_load_options(), joinedload(Booking.payment))
-    )
+    if settings.sslcommerz_configured or settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sandbox payment confirmation is disabled; complete payment through the gateway",
+        )
+
+    result = await db.execute(_booking_query(booking_id, lock=True))
     booking = result.scalar_one_or_none()
     if not booking:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
@@ -228,58 +270,53 @@ async def confirm_sandbox_payment(
     return await _finalize_booking_payment(booking, db, method=method)
 
 
+async def _confirm_gateway_payment(form: Dict[str, Any], db: AsyncSession) -> bool:
+    """
+    Confirms a booking from an SSLCommerz callback ONLY after the gateway's validation API
+    vouches for the transaction id and amount. Idempotent. Returns True when the booking is paid.
+    """
+    tran_id = str(form.get("tran_id") or "")
+    val_id = str(form.get("val_id") or "")
+    if not tran_id or not val_id:
+        return False
+
+    pmt = (await db.execute(select(Payment).where(Payment.tran_id == tran_id))).scalar_one_or_none()
+    if pmt is None:
+        return False
+
+    validated = await validate_payment(val_id, tran_id, pmt.amount)  # network call: before taking the row lock
+    if validated is None:
+        return False
+
+    booking = (await db.execute(_booking_query(pmt.booking_id, lock=True))).scalar_one_or_none()
+    if booking is None or booking.status in (BookingStatus.CANCELLED, BookingStatus.REFUNDED):
+        return False
+    if booking.status == BookingStatus.CONFIRMED:
+        return True
+
+    await _finalize_booking_payment(booking, db, method="SSLCommerz", val_id=val_id, raw_payload=validated)
+    return True
+
+
 @router.post("/ipn")
 async def sslcommerz_ipn_webhook(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    """SSLCommerz Instant Payment Notification webhook handler."""
+    """SSLCommerz Instant Payment Notification webhook handler (verified server-side)."""
     form = dict(await request.form())
-    tran_id = form.get("tran_id")
-    status_val = str(form.get("status", "")).upper()
-    val_id = form.get("val_id")
-
-    if not tran_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing tran_id")
-
-    pmt = (await db.execute(select(Payment).where(Payment.tran_id == str(tran_id)))).scalar_one_or_none()
-    if not pmt:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
-
-    if status_val in ("VALID", "VALIDATED"):
-        bk = (
-            await db.execute(
-                select(Booking)
-                .where(Booking.id == pmt.booking_id)
-                .options(*_booking_load_options(), joinedload(Booking.payment))
-            )
-        ).scalar_one()
-        await _finalize_booking_payment(bk, db, method="SSLCommerz", val_id=str(val_id or ""), raw_payload=form)
+    if await _confirm_gateway_payment(form, db):
         return {"status": "confirmed"}
-
-    pmt.status = PaymentStatus.FAILED
-    await db.commit()
-    return {"status": "failed"}
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment could not be verified")
 
 
 @router.post("/success")
 async def payment_success_callback(request: Request, db: AsyncSession = Depends(get_db)):
-    """Handles SSLCommerz browser redirect after successful payment."""
+    """Handles SSLCommerz browser redirect after payment; confirms only if the gateway validates it."""
     form = dict(await request.form())
-    tran_id = form.get("tran_id")
-    if tran_id:
-        pmt = (await db.execute(select(Payment).where(Payment.tran_id == str(tran_id)))).scalar_one_or_none()
-        if pmt:
-            bk = (
-                await db.execute(
-                    select(Booking)
-                    .where(Booking.id == pmt.booking_id)
-                    .options(*_booking_load_options(), joinedload(Booking.payment))
-                )
-            ).scalar_one_or_none()
-            if bk:
-                await _finalize_booking_payment(bk, db, method="SSLCommerz", val_id=str(form.get("val_id") or ""), raw_payload=form)
-    return RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/my-bookings?payment=success", status_code=303)
+    confirmed = await _confirm_gateway_payment(form, db)
+    outcome = "success" if confirmed else "failed"
+    return RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/my-bookings?payment={outcome}", status_code=303)
 
 
 @router.post("/fail")

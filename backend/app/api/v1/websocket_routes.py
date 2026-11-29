@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections import defaultdict
 from typing import Any, Dict, Set
 from uuid import UUID
@@ -6,11 +8,19 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 router = APIRouter()
 
 
+MAX_CLIENTS_PER_ROOM = 500
+MAX_CLIENTS_TOTAL = 5000
+
+
 class EventConnectionManager:
     """In-memory WebSocket broadcast hub for real-time per-event seat updates."""
 
     def __init__(self) -> None:
         self.rooms: Dict[str, Set[WebSocket]] = defaultdict(set)
+
+    def has_capacity(self, event_id: str) -> bool:
+        room = self.rooms.get(str(event_id), ())
+        return len(room) < MAX_CLIENTS_PER_ROOM and sum(len(r) for r in self.rooms.values()) < MAX_CLIENTS_TOTAL
 
     async def connect(self, event_id: str, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -70,6 +80,15 @@ async def event_websocket(websocket: WebSocket, event_id: str):
     Real-time WebSocket endpoint for interactive seat selection updates.
     Pushes instant Pink/Red/Green seat transitions across all attendees on an event.
     """
+    try:
+        event_id = str(UUID(event_id))  # canonical form, so it matches the room key used by broadcasts
+    except ValueError:
+        await websocket.close(code=1008)
+        return
+    if not event_ws_manager.has_capacity(event_id):
+        await websocket.close(code=1013)
+        return
+
     await event_ws_manager.connect(event_id, websocket)
     try:
         await websocket.send_json({

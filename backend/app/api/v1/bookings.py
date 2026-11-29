@@ -161,8 +161,12 @@ async def create_booking(
     unique_tier_ids = list({req_item.tier_id for req_item in data.items})
 
     # Batch query #1: load all referenced TicketTiers + all active event tiers
+    # Row-lock every tier of the event (stable id order) so concurrent bookings cannot oversell.
     all_event_tiers_res = await db.execute(
-        select(TicketTier).where(TicketTier.event_id == data.event_id, TicketTier.is_active.is_(True))
+        select(TicketTier)
+        .where(TicketTier.event_id == data.event_id, TicketTier.is_active.is_(True))
+        .order_by(TicketTier.id)
+        .with_for_update()
     )
     tiers_by_id: Dict[UUID, TicketTier] = {t.id: t for t in all_event_tiers_res.scalars().all()}
 
@@ -516,18 +520,19 @@ async def cancel_booking(
     db: AsyncSession = Depends(get_db),
 ) -> BookingResponse:
     """Cancel a booking before the event starts. Restores tier availability and cancels tickets."""
-    from datetime import datetime, timezone
-
     if current_user.role == UserRole.ADMIN:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="System administrators do not manage personal bookings",
         )
 
+    # Lock the booking so a double-click or payment callback cannot restore stock twice.
+    # (payment via selectinload: loaded after the lock, so it reflects a concurrent confirmation)
     result = await db.execute(
         select(Booking)
         .where(Booking.id == booking_id)
-        .options(*_booking_load_options(), joinedload(Booking.payment))
+        .options(*_booking_load_options(), selectinload(Booking.payment))
+        .with_for_update(of=Booking)
     )
     booking = result.scalar_one_or_none()
     if not booking:

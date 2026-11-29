@@ -1,16 +1,24 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 import bcrypt
+import jwt
 from fastapi import HTTPException, status
-from jose import JWTError, jwt
+from jwt import PyJWTError
 from app.core.config import settings
+
+# bcrypt only reads the first 72 bytes and bcrypt>=5 raises on longer input, so hashing
+# and verification must truncate identically or long passwords can never log in.
+_BCRYPT_MAX_BYTES = 72
+
+# Valid hash of a throwaway string: lets login spend the same time for unknown emails.
+DUMMY_PASSWORD_HASH = "$2b$12$33wi2xU4qXGLylqs2gOHgO90A1cISy7ZXgxtqm6wsVTSne5pCC4Sa"
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verifies a plain-text password against a bcrypt hashed password."""
     try:
         return bcrypt.checkpw(
-            plain_password.encode("utf-8"),
+            plain_password.encode("utf-8")[:_BCRYPT_MAX_BYTES],
             hashed_password.encode("utf-8"),
         )
     except Exception:
@@ -19,8 +27,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 def get_password_hash(password: str) -> str:
     """Generates a secure bcrypt hash for the provided password."""
-    # Truncate to 72 bytes as per bcrypt specification
-    pw_bytes = password.encode("utf-8")[:72]
+    pw_bytes = password.encode("utf-8")[:_BCRYPT_MAX_BYTES]
     salt = bcrypt.gensalt()
     return bcrypt.hashpw(pw_bytes, salt).decode("utf-8")
 
@@ -44,20 +51,29 @@ def create_refresh_token(data: Dict[str, Any]) -> str:
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
-def decode_token(token: str) -> Dict[str, Any]:
+def decode_token(token: str, token_type: str = "access") -> Dict[str, Any]:
     """
-    Decodes and validates a JWT token.
-    Raises HTTPException 401 if invalid or expired.
+    Decodes and validates a JWT of the expected type ("access" or "refresh").
+    Raises HTTPException 401 if invalid, expired, or of a different type, so a
+    long-lived refresh token can never be replayed as an access token.
     """
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        return payload
-    except JWTError as e:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        ) from e
+        payload = jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            algorithms=[settings.ALGORITHM],
+            options={"require": ["exp"]},
+        )
+    except PyJWTError as e:
+        raise unauthorized from e
+    if payload.get("type") != token_type:
+        raise unauthorized
+    return payload
 
 
 def create_qr_token(ticket_id: str, event_id: str, user_id: str) -> str:
@@ -80,14 +96,14 @@ def decode_qr_token(token: str) -> Dict[str, Any]:
     """
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        if payload.get("type") != "ticket_qr":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid ticket QR token type",
-            )
-        return payload
-    except JWTError as e:
+    except PyJWTError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or expired ticket QR code",
         ) from e
+    if payload.get("type") != "ticket_qr":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid ticket QR token type",
+        )
+    return payload

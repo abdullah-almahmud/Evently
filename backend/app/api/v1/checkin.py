@@ -3,16 +3,23 @@ from datetime import datetime, timezone
 from typing import List
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
-from jose import JWTError, jwt
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import get_current_active_user
-from app.models import Event, EventStaff, Ticket, TicketStatus, User, UserRole, TicketTier
-from app.schemas.ticket import CheckInRequest, CheckInResponse, CheckInStatsResponse, CheckInTicketListItem, TicketResponse
+from app.core.security import decode_qr_token
+from app.models import Event, EventStaff, Ticket, TicketStatus, User, UserRole
+from app.schemas.ticket import (
+    CheckInRequest,
+    CheckInResponse,
+    CheckInStatsResponse,
+    CheckInTicketListItem,
+    TicketResponse,
+    TicketSeatSummary,
+    TicketTierSummary,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,34 +59,39 @@ async def validate_ticket(
     if not qr_code:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="qr_code is required")
 
-    # Decode JWT
+    invalid = CheckInResponse(valid=False, message="Invalid or tampered QR code")
+
+    # Decode and type-check the signed QR token (rejects access/refresh tokens)
     try:
-        token_payload = jwt.decode(qr_code, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-    except JWTError:
-        return CheckInResponse(valid=False, message="Invalid or tampered QR code")
+        token_payload = decode_qr_token(qr_code)
+    except HTTPException:
+        return invalid
 
     ticket_id_str = token_payload.get("ticket_id") or token_payload.get("sub")
     event_id_str = token_payload.get("event_id")
 
     if not ticket_id_str or not event_id_str:
-        return CheckInResponse(valid=False, message="Invalid or tampered QR code")
+        return invalid
 
     try:
         ticket_id = UUID(ticket_id_str)
-        event_id = UUID(event_id_str)
+        UUID(event_id_str)
     except ValueError:
-        return CheckInResponse(valid=False, message="Invalid or tampered QR code")
+        return invalid
 
-    # Fetch ticket with user and tier
     ticket_res = await db.execute(
         select(Ticket)
         .where(Ticket.id == ticket_id)
-        .options(selectinload(Ticket.user), selectinload(Ticket.tier))
+        .options(selectinload(Ticket.user), selectinload(Ticket.tier), selectinload(Ticket.seat))
     )
     ticket = ticket_res.scalar_one_or_none()
 
     if not ticket:
         return CheckInResponse(valid=False, message="Ticket not found")
+
+    # Authorize BEFORE revealing anything about the ticket (status, check-in time).
+    if not await _is_staff_or_organizer(current_user, ticket.event_id, db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to check in tickets for this event")
 
     if ticket.status == TicketStatus.USED:
         checked_time = ticket.checked_in_at.strftime("%Y-%m-%d %H:%M:%S") if ticket.checked_in_at else "unknown"
@@ -88,17 +100,17 @@ async def validate_ticket(
     if ticket.status == TicketStatus.CANCELLED:
         return CheckInResponse(valid=False, message="Ticket is cancelled")
 
-    # Verify requesting user is authorized for this event
-    authorized = await _is_staff_or_organizer(current_user, ticket.event_id, db)
-    if not authorized:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to check in tickets for this event")
-
-    # Mark as used
-    ticket.status = TicketStatus.USED
-    ticket.checked_in_at = datetime.now(timezone.utc)
-    ticket.checked_in_by = current_user.id
+    # Atomic claim: only one concurrent scan can flip ACTIVE -> USED, so one ticket admits one person.
+    now = datetime.now(timezone.utc)
+    claim = await db.execute(
+        update(Ticket)
+        .where(Ticket.id == ticket.id, Ticket.status == TicketStatus.ACTIVE)
+        .values(status=TicketStatus.USED, checked_in_at=now, checked_in_by=current_user.id)
+    )
+    if claim.rowcount != 1:
+        await db.rollback()
+        return CheckInResponse(valid=False, message="Ticket already used")
     await db.commit()
-    await db.refresh(ticket)
 
     logger.info(f"[CHECKIN] Ticket {ticket.id} checked in by {current_user.email}")
 
@@ -106,7 +118,20 @@ async def validate_ticket(
     return CheckInResponse(
         valid=True,
         message=f"Check-in successful! Welcome, {attendee_name}",
-        ticket=TicketResponse.model_validate(ticket),
+        ticket=TicketResponse(
+            id=ticket.id,
+            event_id=ticket.event_id,
+            tier_id=ticket.tier_id,
+            user_id=ticket.user_id,
+            seat_id=ticket.seat_id,
+            seat=TicketSeatSummary.model_validate(ticket.seat) if ticket.seat else None,
+            qr_code=ticket.qr_code,
+            status=TicketStatus.USED,
+            checked_in_at=now,
+            created_at=ticket.created_at,
+            event=None,
+            tier=TicketTierSummary.model_validate(ticket.tier) if ticket.tier else None,
+        ),
         attendee_name=attendee_name,
     )
 

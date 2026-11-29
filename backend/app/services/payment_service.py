@@ -1,6 +1,6 @@
-import hashlib
 import logging
-from typing import Any, Dict
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, Optional
 import httpx
 from app.core.config import settings
 
@@ -81,33 +81,48 @@ async def initiate_sslcommerz_payment(
         }
 
 
-async def verify_ipn(post_data: Dict[str, Any]) -> bool:
+async def validate_payment(
+    val_id: str,
+    expected_tran_id: str,
+    expected_amount: Decimal,
+) -> Optional[Dict[str, Any]]:
     """
-    Verifies SSLCommerz Instant Payment Notification (IPN) webhook authenticity.
-    Validates the transaction with SSLCommerz validation API using val_id.
+    Asks SSLCommerz's validation API whether `val_id` is a genuine, paid transaction for
+    OUR transaction id and amount. Gateway callbacks are unauthenticated browser/IPN posts,
+    so nothing in them may be trusted until this returns the validated record.
+    Fails closed: returns None when unconfigured, unreachable, mismatched or risky.
     """
-    val_id = post_data.get("val_id")
-    if not val_id:
-        return False
-
-    # Development shortcut for testing
-    if not settings.SSLCOMMERZ_STORE_ID or settings.SSLCOMMERZ_STORE_ID == "your-store-id":
-        return True
-
-    base_url = settings.sslcommerz_base_url
-    validator_url = (
-        f"{base_url}/validator/api/validationserverAPI.php"
-        f"?val_id={val_id}"
-        f"&store_id={settings.SSLCOMMERZ_STORE_ID}"
-        f"&store_passwd={settings.SSLCOMMERZ_STORE_PASSWORD}"
-        f"&format=json"
-    )
+    if not val_id or not settings.sslcommerz_configured:
+        return None
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.get(validator_url)
-            validation_data = response.json()
-            return validation_data.get("status") in ("VALID", "VALIDATED")
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(
+                f"{settings.sslcommerz_base_url}/validator/api/validationserverAPI.php",
+                params={
+                    "val_id": val_id,
+                    "store_id": settings.SSLCOMMERZ_STORE_ID,
+                    "store_passwd": settings.SSLCOMMERZ_STORE_PASSWORD,
+                    "format": "json",
+                },
+            )
+            data = response.json()
     except Exception as e:
-        logger.error(f"Error during SSLCommerz IPN verification: {e}")
-        return False
+        logger.error(f"Error during SSLCommerz payment validation: {type(e).__name__}")
+        return None
+
+    try:
+        paid = Decimal(str(data.get("amount"))).quantize(Decimal("0.01"))
+    except (InvalidOperation, TypeError):
+        return None
+
+    if (
+        data.get("status") not in ("VALID", "VALIDATED")
+        or data.get("tran_id") != expected_tran_id
+        or data.get("currency_type") != "BDT"
+        or paid != Decimal(expected_amount).quantize(Decimal("0.01"))
+        or str(data.get("risk_level", "0")) == "1"  # gateway flags the transaction as risky: hold it
+    ):
+        logger.warning(f"SSLCommerz validation rejected for tran_id={expected_tran_id}")
+        return None
+    return data
