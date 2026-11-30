@@ -266,15 +266,21 @@ async def _ensure_event_seats(
 
 @router.get("/my-events", response_model=List[EventResponse])
 async def list_my_events(
+    include_cancelled: bool = Query(False, description="Whether to include cancelled events"),
     current_user: User = Depends(get_current_organizer),
     db: AsyncSession = Depends(get_db),
 ) -> List[EventResponse]:
     """
-    Lists all events created by the authenticated organizer across all lifecycle states.
+    Lists all events created by the authenticated organizer.
+    Excludes cancelled events by default.
     """
+    filters = [Event.organizer_id == current_user.id]
+    if not include_cancelled:
+        filters.append(Event.status != EventStatus.CANCELLED)
+
     query = (
         select(Event)
-        .where(Event.organizer_id == current_user.id)
+        .where(*filters)
         .options(*_event_load_options())
         .order_by(Event.created_at.desc())
     )

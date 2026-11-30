@@ -24,6 +24,7 @@ import { toast } from 'sonner'
 
 export function OrganizerEventsPage() {
   const [events, setEvents] = useState<Event[]>([])
+  const [showCancelled, setShowCancelled] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null)
 
@@ -39,6 +40,10 @@ export function OrganizerEventsPage() {
       setIsLoading(false)
     }
   }
+
+  const displayedEvents = showCancelled
+    ? events
+    : events.filter((e) => e.status !== 'CANCELLED')
 
   useEffect(() => {
     loadMyEvents()
@@ -113,11 +118,23 @@ export function OrganizerEventsPage() {
       </div>
 
       <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-lg">Your Events</CardTitle>
-          <CardDescription>
-            {events.length} {events.length === 1 ? 'event' : 'events'} created under your account
-          </CardDescription>
+        <CardHeader className="pb-3 flex flex-row items-center justify-between">
+          <div>
+            <CardTitle className="text-lg">Your Events</CardTitle>
+            <CardDescription>
+              {displayedEvents.length} {displayedEvents.length === 1 ? 'event' : 'events'} created under your account
+            </CardDescription>
+          </div>
+          {events.some((e) => e.status === 'CANCELLED') && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setShowCancelled(!showCancelled)}
+              className="text-xs h-8"
+            >
+              {showCancelled ? 'Hide Cancelled' : 'Show Cancelled'}
+            </Button>
+          )}
         </CardHeader>
         <CardContent>
           {isLoading ? (
@@ -132,12 +149,12 @@ export function OrganizerEventsPage() {
                 </div>
               ))}
             </div>
-          ) : events.length === 0 ? (
+          ) : displayedEvents.length === 0 ? (
             <div className="text-center py-12 space-y-4">
               <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-muted">
                 <FolderOpen className="h-6 w-6 text-muted-foreground" />
               </div>
-              <h3 className="font-semibold text-base">No events created yet</h3>
+              <h3 className="font-semibold text-base">No active events</h3>
               <p className="text-sm text-muted-foreground max-w-sm mx-auto">
                 Get started by creating your first university event, defining venues, and ticket passes.
               </p>
@@ -159,7 +176,7 @@ export function OrganizerEventsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
-                  {events.map((event) => {
+                  {displayedEvents.map((event) => {
                     const isBusy = actionLoadingId === event.id
                     const tierCount = event.tiers?.length ?? event.ticket_tiers?.length ?? 0
                     return (
