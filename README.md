@@ -112,25 +112,6 @@ Frontend will be at: `http://localhost:5173`
 
 ---
 
-## Environment Variables
-
-### Backend (`backend/.env`)
-
-| Variable | Description | Example |
-|---|---|---|
-| `DATABASE_URL` | PostgreSQL connection string (asyncpg) | `postgresql+asyncpg://user:pass@host:5432/evently` |
-| `REDIS_URL` | Redis connection string | `redis://default:pass@host:port` |
-| `ENVIRONMENT` | `development` (default) or `production`. In production the API refuses to start with a weak/default `SECRET_KEY`, disables `/docs`, restricts CORS to `FRONTEND_URL`, and disables sandbox payment confirmation | `production` |
-| `SECRET_KEY` | JWT signing secret (min 32 chars, **unique per deployment** — the repo default is public). Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"` | `your-long-random-secret-key-here` |
-| `BACKEND_URL` | Public base URL of this API; SSLCommerz posts payment callbacks/IPNs to `BACKEND_URL/api/v1/payments/{success,fail,cancel,ipn}` | `https://evently-api.onrender.com` |
-| `GOOGLE_CLIENT_ID` | Google OAuth2 client ID | From Google Cloud Console |
-| `GOOGLE_CLIENT_SECRET` | Google OAuth2 client secret | From Google Cloud Console |
-| `GOOGLE_REDIRECT_URI` | OAuth callback URL | `http://localhost:8000/api/v1/auth/google/callback` |
-| `FRONTEND_URL` | Frontend origin for CORS + redirects | `http://localhost:5173` |
-| `RESEND_API_KEY` | Resend email service API key | From resend.com |
-| `SSLCOMMERZ_STORE_ID` | SSLCommerz store ID | From sandbox.sslcommerz.com |
-| `SSLCOMMERZ_STORE_PASSWORD` | SSLCommerz store password | From sandbox.sslcommerz.com |
-
 ### Frontend (`frontend/.env`)
 
 | Variable | Description | Default |
